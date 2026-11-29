@@ -7,7 +7,7 @@ namespace SoulmvKit
     public static class AppConfig
     {
         public const string AppName = "Auxiliar MV Soul";
-        public const string Versao = "0.6.13";   // 0.6.13: Justificativas — busca paciente a paciente quando a lista geral do PEP falha (defeito do servidor em 28/11/2026); Antimicrobianos deixa de marcar todos como sem justificativa quando elas não foram lidas
+        public const string Versao = "0.6.14";   // 0.6.14: Solicitações — HORÁRIO com "Madrugada de amanhã" e "Manhã de amanhã" (lê o dia seguinte no MV, emitidas ou não, com o selo Alta); os turnos simples ficam só com os de hoje
 
         public const string HostPlaceholder = "http://mv-servidor.local";
 

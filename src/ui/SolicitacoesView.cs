@@ -42,6 +42,7 @@ namespace SoulmvKit.UI
         private readonly HashSet<long> _atendidas = new HashSet<long>();   // realçar recém-atendidas (verde)
         private long _maxNumero;
         private int _faltam;                // quantas o MV informou e a última leitura não trouxe (0 = conferida)
+        private bool _teto;                 // a última leitura parou no teto de linhas
         private string _sit = "", _orig = "";
         private bool _busy;
         private bool _trocandoUI;   // suprime o handler do combo durante ajustes programáticos
@@ -124,7 +125,7 @@ namespace SoulmvKit.UI
             tl.ColumnCount = 6;
             tl.RowCount = 4;
             // Larguras (base 96 DPI): estoque 166 ("Farmácia Central" sem reticências),
-            // situação 164, origem 124, horário 124 ("Madrugada"), botão 136 — 714 fixos.
+            // situação 164, origem 124, horário 216 ("Madrugada de amanhã"), botão 136 — 806 fixos.
             // SITUAÇÃO precisa de 164: em 96 DPI (monitor da farmácia) a fonte rende mais
             // larga e a face fechada com "Em atendimento" saía cortada com 140 (a elipse
             // dispara pela largura MEDIDA do texto, com a folga do GDI, não pelos glifos).
@@ -134,7 +135,7 @@ namespace SoulmvKit.UI
             tl.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Theme.S(166))); // estoque
             tl.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Theme.S(164))); // situação
             tl.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Theme.S(124))); // origem
-            tl.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Theme.S(124))); // horário
+            tl.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Theme.S(LarguraHorario))); // horário
             tl.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));           // busca (elástica)
             tl.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, Theme.S(LarguraBotaoBarra))); // Recarregar tudo
             for (int i = 0; i < 4; i++) tl.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -165,12 +166,15 @@ namespace SoulmvKit.UI
 
             // Turno dos pedidos que vêm das prescrições (ver Turnos). Diferente dos dois ao
             // lado, este filtra o que JÁ está na tela, na hora: nada é perguntado ao MV, e a
-            // foto que as outras abas usam continua inteira.
+            // foto que as outras abas usam continua inteira. Os turnos simples são os de HOJE;
+            // os dois "de amanhã" são a exceção: leem o dia seguinte no MV (ver FotoAmanha).
             cmbTurno = NovoCombo(new object[] {
                 new OpcaoItem("Todos", ""), new OpcaoItem("Madrugada", Turnos.Madrugada),
                 new OpcaoItem("Manhã", Turnos.Manha), new OpcaoItem("Tarde", Turnos.Tarde),
-                new OpcaoItem("Noite", Turnos.Noite) });
-            cmbTurno.SelectedIndexChanged += new EventHandler(delegate { if (!_busy && grid != null) RenderGrid(); });
+                new OpcaoItem("Noite", Turnos.Noite),
+                new OpcaoItem("Madrugada de amanhã", Turnos.Madrugada + DeAmanha),
+                new OpcaoItem("Manhã de amanhã", Turnos.Manha + DeAmanha) });
+            cmbTurno.SelectedIndexChanged += new EventHandler(OnTurnoMudou);
             tl.Controls.Add(cmbTurno, 3, 1);
 
             _campoBusca = BuildBusca();
@@ -199,12 +203,13 @@ namespace SoulmvKit.UI
         }
 
         // Barra de filtros em uma ou duas linhas, conforme a largura. Numa linha só ela pede os
-        // 714 fixos mais uma busca de uns 130; faltando isso, a busca e o botão descem:
+        // 806 fixos mais uma busca de uns 130; faltando isso, a busca e o botão descem:
         //   ESTOQUE | SITUAÇÃO | ORIGEM | HORÁRIO
         //   BUSCAR (sob as três primeiras) ....... | Recarregar tudo (sob o horário, até a borda)
         // Na 2ª linha a busca até fica melhor do que era na janela mínima (sobravam 66 px).
         private const int LarguraBotaoBarra = 136;
-        private const int LarguraDeUmaLinha = 166 + 164 + 124 + 124 + LarguraBotaoBarra + 130;
+        private const int LarguraHorario = 216;
+        private const int LarguraDeUmaLinha = 166 + 164 + 124 + LarguraHorario + LarguraBotaoBarra + 130;
         private TableLayoutPanel _barra;
         private Label _rotuloBusca;
         private Control _campoBusca;
@@ -763,6 +768,7 @@ namespace SoulmvKit.UI
             _monitorHost = null;
             _sessaoId++;
             _memoria.Clear(); _memNovos.Clear(); _memAtendidas.Clear();
+            _amanha.Clear(); _erroAmanha.Clear();
             AltasPacientes.Limpar();
             if (estava) Logger.Log("Solicitações: monitor em segundo plano desligado.");
         }
@@ -789,6 +795,17 @@ namespace SoulmvKit.UI
                 bool completo = (_monitorTicks % TicksParaVarreduraCompleta) == 1
                                 || _diaDaUltimaVarredura.Date != DateTime.Today;   // virou o dia
                 await AtualizarEstoqueAsync(_ultimoEstoque, completo, false, sessao);
+
+                // Com "… de amanhã" escolhido na tela, o dia seguinte é relido de tempos em
+                // tempos (MinutosAmanha) na mesma vez do portão.
+                var v = _viva;
+                if (sessao == _sessaoId && _monitorHost != null && _monitorHost.Session != null
+                    && v != null && !v.IsDisposed && !v.Disposing && v._estoque == _ultimoEstoque && v.QuerAmanha())
+                {
+                    if (await AtualizarAmanhaAsync(_monitorHost.Session, _ultimoEstoque, sessao, false)
+                        && v == _viva && !v.IsDisposed && !v.Disposing)
+                        v.AoLerAmanha();
+                }
             }
             catch (SessaoExpiradaException)
             {
@@ -901,7 +918,7 @@ namespace SoulmvKit.UI
             _diaDaUltimaVarredura = hoje;
             // Alta médica de quem ainda tem pedido por atender: vem do PEP, sem esperar e fora
             // do portão do MV (a saída do paciente já veio na própria lista).
-            AltasPacientes.Conferir(host.Session, itens);
+            AltasPacientes.Conferir(host.Session, ComAmanhaSeNaTela(estoque, itens));
             var aviso = FotoAtualizada;
             if (aviso != null)
             {
@@ -967,6 +984,87 @@ namespace SoulmvKit.UI
                 res.Faltam += dia.Faltam;
             }
             return res;
+        }
+
+        // ===== TURNOS DE AMANHÃ ("Madrugada de amanhã" / "Manhã de amanhã" no HORÁRIO) =====
+        // A lista normal só traz de amanhã o que o MV já emitiu (às 19h e às 20h). Antes disso a
+        // farmácia já quer saber o que vai montar e quem teve alta (29/11/2026: "preciso saber as
+        // altas da madrugada antes das 19h"). Estas opções leem o dia seguinte inteiro no MV,
+        // emitidas ou não, numa foto à parte: a foto principal (e o PAM e os Antimicrobianos, que
+        // vivem dela) não muda. Só é lida com a opção escolhida na tela, e relida a cada
+        // MinutosAmanha pelo monitor, com F5 e com "Recarregar tudo".
+        private const string DeAmanha = "+";      // sufixo do valor da opção (ex.: "D+")
+        private const int MinutosAmanha = 2;
+
+        private class FotoAmanha
+        {
+            public DateTime Dia;                 // o "amanhã" da leitura (não serve depois da meia-noite)
+            public DateTime Quando;
+            public List<Solicitacao> Itens;
+            public int Faltam;
+        }
+        private static readonly Dictionary<int, FotoAmanha> _amanha = new Dictionary<int, FotoAmanha>();
+        private static readonly Dictionary<int, string> _erroAmanha = new Dictionary<int, string>();
+        private static bool _lendoAmanha;
+
+        // Foto de amanhã do estoque, se ainda for de amanhã (null = não lida).
+        private static FotoAmanha FotoDeAmanha(int estoque)
+        {
+            FotoAmanha f;
+            if (_amanha.TryGetValue(estoque, out f) && f != null && f.Dia == DateTime.Today.AddDays(1)) return f;
+            return null;
+        }
+        private static bool AmanhaVelha(int estoque)
+        {
+            var f = FotoDeAmanha(estoque);
+            return f == null || (DateTime.Now - f.Quando).TotalMinutes >= MinutosAmanha;
+        }
+
+        // Lê no MV todas as solicitações de amanhã do estoque. Quem chama JÁ segura o MvGate.
+        // Sessão vencida sobe; outro erro fica guardado para o aviso da tela (a foto anterior
+        // continua valendo). true = leu.
+        private static async Task<bool> AtualizarAmanhaAsync(Session s, int estoque, int sessao, bool forcar)
+        {
+            if (s == null || _lendoAmanha) return false;
+            if (!forcar && !AmanhaVelha(estoque)) return false;
+            _lendoAmanha = true;
+            try
+            {
+                DateTime dia = DateTime.Today.AddDays(1);
+                var r = await MorphisClient.ListarDiaAsync(s, estoque, null, null, dia);
+                if (sessao != _sessaoId) return false;   // logout no meio: nada disto vale mais
+                var f = new FotoAmanha();
+                f.Dia = dia; f.Quando = DateTime.Now; f.Itens = new List<Solicitacao>(r.Itens); f.Faltam = r.Faltam;
+                _amanha[estoque] = f;
+                _erroAmanha.Remove(estoque);
+                // Alta médica (PEP) também de quem só tem pedido de amanhã ainda não emitido.
+                var foto = SnapshotEstatico(estoque);
+                var todas = new List<Solicitacao>(f.Itens);
+                if (foto != null && foto.Quando.Date == DateTime.Today) todas.AddRange(foto.Itens);
+                AltasPacientes.Conferir(s, todas);
+                return true;
+            }
+            catch (SessaoExpiradaException) { throw; }
+            catch (Exception ex)
+            {
+                if (sessao == _sessaoId) _erroAmanha[estoque] = ex.Message;
+                Logger.Log("Solicitações de amanhã (est " + estoque + "): " + ex.Message);
+                return false;
+            }
+            finally { _lendoAmanha = false; }
+        }
+
+        // Lista para a conferência das altas: com "… de amanhã" na tela, entram também os
+        // pedidos de amanhã ainda não emitidos (que a foto principal não tem).
+        private static IList<Solicitacao> ComAmanhaSeNaTela(int estoque, IList<Solicitacao> itens)
+        {
+            var v = _viva;
+            if (v == null || v.IsDisposed || v.Disposing || v._estoque != estoque || !v.QuerAmanha()) return itens;
+            var f = FotoDeAmanha(estoque);
+            if (f == null) return itens;
+            var todas = new List<Solicitacao>(itens);
+            todas.AddRange(f.Itens);
+            return todas;
         }
 
         // A solicitação está DENTRO da janela de 7 dias e é de um dia ANTERIOR a hoje (hoje veio
@@ -1090,6 +1188,7 @@ namespace SoulmvKit.UI
             _maxNumero = maxNumero;
             _ultimaAtualizacao = quando;
             _faltam = faltam;
+            _teto = teto;
             AbsorverMarcas();
             OrdenarDesc();
 
@@ -1213,6 +1312,7 @@ namespace SoulmvKit.UI
             {
                 RestaurarDoSnapshot(snap);
                 AtualizarBanner(false);
+                if (QuerAmanha()) LerAmanhaNaTela();   // a carga completa já lê amanhã por conta própria
             }
             else
                 CarregarTudo();
@@ -1245,7 +1345,7 @@ namespace SoulmvKit.UI
             _ultimaAtualizacao = snap.Quando;
             OrdenarDesc(); RenderGrid();
             // Lista reaberta da foto: a alta médica (PEP) não espera a próxima varredura.
-            if (_host.Session != null) AltasPacientes.Conferir(_host.Session, snap.Itens);
+            if (_host.Session != null) AltasPacientes.Conferir(_host.Session, ComAmanhaSeNaTela(_estoque, snap.Itens));
         }
 
         // Aplica nos combos o filtro gravado no snapshot ("sit|orig|dias"; período fixo em
@@ -1322,6 +1422,11 @@ namespace SoulmvKit.UI
                 // completa só se o dia virou. O banner volta ao normal na absorção.
                 bool completo = _diaDaUltimaVarredura.Date != DateTime.Today;
                 await AtualizarEstoqueAsync(_estoque, completo, false, sessao);
+                if (QuerAmanha() && !IsDisposed && !Disposing)
+                {
+                    await AtualizarAmanhaAsync(_host.Session, _estoque, sessao, true);
+                    if (!IsDisposed && !Disposing) { RenderGrid(); AtualizarBanner(_teto); }
+                }
             }
             catch (SessaoExpiradaException)
             {
@@ -1390,7 +1495,13 @@ namespace SoulmvKit.UI
             {
                 await AtualizarEstoqueAsync(_estoque, true /*completo*/, true /*ignorarDiff*/, _sessaoId);
                 if (IsDisposed || Disposing) return;
-                if (_itens.Count == 0) AtualizarBanner(false);   // sem itens não há absorção
+                if (QuerAmanha())
+                {
+                    await AtualizarAmanhaAsync(_host.Session, _estoque, _sessaoId, true);
+                    if (IsDisposed || Disposing) return;
+                    RenderGrid();
+                }
+                if (_itens.Count == 0 || QuerAmanha()) AtualizarBanner(_teto);   // sem itens não há absorção
             }
             catch (SessaoExpiradaException)
             {
@@ -1429,11 +1540,92 @@ namespace SoulmvKit.UI
             txtBusca.Enabled = true;
         }
 
-        // Turno escolhido no filtro HORÁRIO ("" = todos).
+        // Valor da opção do filtro HORÁRIO ("" = todos; "D+"/"M+" = turno de amanhã).
         private string TurnoEscolhido()
         {
             var op = cmbTurno != null ? cmbTurno.SelectedItem as OpcaoItem : null;
             return op != null ? op.Valor : "";
+        }
+        private bool QuerAmanha() { return TurnoEscolhido().EndsWith(DeAmanha, StringComparison.Ordinal); }
+
+        private void OnTurnoMudou(object sender, EventArgs e)
+        {
+            if (_busy || grid == null) return;
+            RenderGrid();
+            if (_host.Session == null) return;   // pré-visualização: o aviso dela fica
+            AtualizarBanner(_teto);
+            if (QuerAmanha()) LerAmanhaNaTela();
+        }
+
+        // Opção de amanhã escolhida: lê o dia seguinte se a foto dele faltar ou estiver velha.
+        private bool _esperandoAmanha;   // esperando a vez no portão do MV
+        private async void LerAmanhaNaTela()
+        {
+            if (_host.Session == null || _esperandoAmanha || _lendoAmanha || !AmanhaVelha(_estoque)) return;
+            int estoque = _estoque, sessao = _sessaoId;
+            _esperandoAmanha = true;
+            RenderGrid(); AtualizarBanner(_teto);
+            bool tenho = false;
+            try
+            {
+                tenho = await MvGate.EntrarAsync("solicitacoes-amanha", 60000);
+                if (IsDisposed || Disposing) return;
+                if (!tenho)
+                {
+                    _erroAmanha[estoque] = "o servidor está respondendo outra consulta. Tente de novo com F5";
+                    return;
+                }
+                await AtualizarAmanhaAsync(_host.Session, estoque, sessao, false);
+            }
+            catch (SessaoExpiradaException)
+            {
+                if (!IsDisposed && !Disposing) _host.SessaoExpirou();
+            }
+            catch (Exception ex) { _erroAmanha[estoque] = ex.Message; }
+            finally
+            {
+                if (tenho) MvGate.Sair();
+                _esperandoAmanha = false;
+                if (!IsDisposed && !Disposing && !_busy) { RenderGrid(); AtualizarBanner(_teto); }
+            }
+        }
+
+        // O monitor releu amanhã: redesenha (com o mouse em cima da grade fica pendente, pelo
+        // mesmo motivo de AbsorverAtualizacao).
+        private void AoLerAmanha()
+        {
+            if (IsDisposed || Disposing || grid == null || _busy) return;
+            if (QuerAmanha())
+            {
+                if (grid.Visible && MouseSobreAGrade())
+                {
+                    if (!_renderPendente) { _renderPendente = true; _adiadoDesde = DateTime.Now; }
+                }
+                else RenderGrid();
+            }
+            AtualizarBanner(_teto);
+        }
+
+        // Solicitações de amanhã para a tela: as já emitidas que a lista normal tem (mais
+        // recentes: relidas a cada 30 s) e o resto da foto de amanhã, com os filtros de
+        // situação e origem aplicados aqui (a foto de amanhã é lida sem filtro).
+        private List<Solicitacao> ListaDeAmanha()
+        {
+            DateTime dia = DateTime.Today.AddDays(1), d;
+            var lista = new List<Solicitacao>();
+            var vistos = new HashSet<long>();
+            foreach (var s in _itens)
+                if (TentarData(s.Data, out d) && d == dia && vistos.Add(s.Numero) && PassaFiltros(s)) lista.Add(s);
+            var f = FotoDeAmanha(_estoque);
+            if (f != null)
+                foreach (var s in f.Itens)
+                    if (vistos.Add(s.Numero) && PassaFiltros(s)) lista.Add(s);
+            lista.Sort(delegate(Solicitacao a, Solicitacao b) { return b.Numero.CompareTo(a.Numero); });
+            return lista;
+        }
+        private bool PassaFiltros(Solicitacao s)
+        {
+            return (_sit.Length == 0 || s.Situacao == _sit) && PassaOrigemDe(s, _orig);
         }
 
         private void OrdenarDesc()
@@ -1447,14 +1639,20 @@ namespace SoulmvKit.UI
         {
             string busca = txtBusca != null ? txtBusca.Text : "";
             bool temBusca = busca != null && busca.Trim().Length > 0;
+            bool amanha = QuerAmanha();
             string turno = TurnoEscolhido();
-            var mostrar = _itens;
+            if (amanha) turno = turno.Substring(0, turno.Length - DeAmanha.Length);
+            var fonte = amanha ? ListaDeAmanha() : _itens;
+            var mostrar = fonte;
             if (temBusca || turno.Length > 0)
             {
+                DateTime hoje = DateTime.Today, d;
                 mostrar = new List<Solicitacao>();
-                foreach (var s in _itens)
+                foreach (var s in fonte)
                 {
                     if (turno.Length > 0 && Turnos.De(s) != turno) continue;
+                    // Turno simples = o de hoje: os de amanhã já emitidos têm opção própria.
+                    if (!amanha && turno.Length > 0 && TentarData(s.Data, out d) && d > hoje) continue;
                     if (temBusca && !BuscaSolicitacao.Corresponde(s, busca, AltasPacientes.De(s) != null)) continue;
                     mostrar.Add(s);
                 }
@@ -1509,10 +1707,17 @@ namespace SoulmvKit.UI
                 else if (_atendidas.Contains(s.Numero)) grid.Rows[r].DefaultCellStyle.BackColor = Theme.SuccessBg; // recém-atendida (verde)
             }
 
-            bool tem = mostrar.Count > 0;
-            lblVazio.Text = (temBusca && _itens.Count > 0)
-                ? "Nada encontrado para essa busca."
-                : "Nenhuma solicitação para os filtros escolhidos.";
+            // Amanhã ainda não lido: nada de mostrar só as já emitidas com cara de lista completa.
+            bool lendo = amanha && FotoDeAmanha(_estoque) == null && (_lendoAmanha || _esperandoAmanha || _busy);
+            bool tem = mostrar.Count > 0 && !lendo;
+            if (lendo)
+                lblVazio.Text = "Lendo as solicitações de amanhã no MV...";
+            else if (temBusca && fonte.Count > 0)
+                lblVazio.Text = "Nada encontrado para essa busca.";
+            else if (amanha)
+                lblVazio.Text = "Nenhuma solicitação de amanhã neste horário até agora.";
+            else
+                lblVazio.Text = "Nenhuma solicitação para os filtros escolhidos.";
             grid.Visible = tem; lblVazio.Visible = !tem;
             grid.LimparSelecao();   // ClearSelection sozinho deixaria a célula corrente fantasma
             grid.ResumeLayout();
@@ -1556,7 +1761,9 @@ namespace SoulmvKit.UI
         // continua marcando a varredura que trouxe novidade.
         private void AtualizarBanner(bool teto)
         {
-            string periodo = _estoque == EstoqueCaf ? "últimos " + DiasCaf + " dias" : (TemDeAmanha() ? "hoje e amanhã" : "hoje");
+            if (QuerAmanha()) { AtualizarBannerAmanha(); return; }
+            string periodo = _estoque == EstoqueCaf ? "últimos " + DiasCaf + " dias"
+                : (TemDeAmanha() && TurnoEscolhido().Length == 0 ? "hoje e amanhã" : "hoje");
 
             if (teto)
                 banner.SetState(StatusKind.Warning,
@@ -1571,6 +1778,28 @@ namespace SoulmvKit.UI
                     "Atualizado às " + _ultimaAtualizacao.ToString("HH:mm:ss") + " (" + periodo + ").");
             else
                 banner.SetState(StatusKind.Info, "Nenhuma solicitação (" + periodo + ") para os filtros escolhidos.");
+        }
+
+        private void AtualizarBannerAmanha()
+        {
+            string dia = DateTime.Today.AddDays(1).ToString("dd/MM");
+            var f = FotoDeAmanha(_estoque);
+            string erro;
+            if (!_erroAmanha.TryGetValue(_estoque, out erro) || erro == null) erro = null;
+            else erro = erro.TrimEnd('.', ' ');
+            if (f == null && (_lendoAmanha || _esperandoAmanha || _busy))
+                banner.SetState(StatusKind.Busy, "Lendo as solicitações de amanhã (" + dia + ") no MV...");
+            else if (erro != null)
+                banner.SetState(StatusKind.Warning, "Não foi possível ler as solicitações de amanhã (" + dia + "): " + erro
+                    + (f != null ? ". Mostrando a leitura das " + f.Quando.ToString("HH:mm:ss") + "." : ". Mostrando só as já emitidas."));
+            else if (f == null)
+                banner.SetState(StatusKind.Info, "Amanhã (" + dia + "): mostrando só as já emitidas.");
+            else if (f.Faltam > 0)
+                banner.SetState(StatusKind.Warning,
+                    "A lista de amanhã pode estar incompleta: o MV informa " + f.Faltam + " a mais. Use F5.");
+            else
+                banner.SetState(StatusKind.Info,
+                    "Amanhã (" + dia + "), emitidas ou não. Lido às " + f.Quando.ToString("HH:mm:ss") + ".");
         }
 
     }
